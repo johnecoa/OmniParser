@@ -5,8 +5,13 @@ import cv2
 import numpy as np
 import time
 import json
+import re
+import ctypes
+import threading
 import pyperclip
 import random
+import win32gui
+import win32con
 from PIL import ImageGrab, Image
 
 from detector import (
@@ -24,7 +29,28 @@ CAPTURA_MODO = 'printscreen'
 CAPTURA_ESPERA_APERTURA = 1
 CAPTURA_ESPERA_POST_CLICK = 0.3
 ESPERA_POST_PEGADO_CHATBOT = 2.0
+ESPERA_CURSOR_CHATBOT = 0.15
+ESPERA_TEXTO_CHATBOT = 0.4
+TIMEOUT_ENVIAR_CHATBOT = 20
+TIMEOUT_RESPUESTA_CHATBOT = 60
 VERIFICAR_CADA_N_PREGUNTAS = 3
+
+# Pausa global: Ctrl + Alt + P. Se consulta con GetAsyncKeyState, así que
+# funciona aunque la terminal de Conda no tenga el foco.
+TECLAS_PAUSA = (0x11, 0x12, 0x50)  # VK_CONTROL, VK_MENU (Alt), VK_P
+INTERVALO_PAUSA = 0.05
+EVENTO_PAUSA = threading.Event()
+_PAUSA_HILO_INICIADO = False
+ULTIMA_RESPUESTA_CHATBOT = None
+ACCION_CHATBOT_RE = re.compile(
+    r'(?:^|;)\s*(?:'
+    r'C:\s*\d+'
+    r'|W!?:\s*\d+\s*:'
+    r'|D:\s*\d+\s*>\s*\d+'
+    r'|S:\s*\d+\s*:'
+    r'|B:[A-Za-z_]+'
+    r')',
+    re.IGNORECASE | re.MULTILINE)
 SCROLL_ANTES_PRIORIDAD = True
 SCROLL_ANTES_NEXT = True
 
@@ -61,6 +87,51 @@ USAR_PADDLEOCR = True
 COORDENADAS_FILE = 'coordenadas_ui.json'
 ELEMENTOS_ACTUALES = []
 FINISHED_FLAG = False
+
+
+# ============================================================
+# PAUSA GLOBAL (Ctrl + Alt + P)
+# ============================================================
+def _monitorear_pausa():
+    """Hilo daemon: detecta Ctrl+Alt+P aunque otra ventana tenga el foco."""
+    pulsado_antes = False
+    while True:
+        try:
+            pulsado = all(
+                ctypes.windll.user32.GetAsyncKeyState(tecla) & 0x8000
+                for tecla in TECLAS_PAUSA
+            )
+            if pulsado and not pulsado_antes:
+                if EVENTO_PAUSA.is_set():
+                    EVENTO_PAUSA.clear()
+                    print("\n▶️ Programa reanudado (Ctrl+Alt+P)")
+                else:
+                    EVENTO_PAUSA.set()
+                    print("\n⏸️ Programa pausado (Ctrl+Alt+P para reanudar)")
+            pulsado_antes = pulsado
+        except Exception:
+            pass
+        time.sleep(INTERVALO_PAUSA)
+
+
+def iniciar_monitor_pausa():
+    """Arranca una sola vez el monitor de pausa global."""
+    global _PAUSA_HILO_INICIADO
+    if _PAUSA_HILO_INICIADO:
+        return
+    _PAUSA_HILO_INICIADO = True
+    threading.Thread(target=_monitorear_pausa, daemon=True).start()
+    print("⏸️ Pausa global: Ctrl+Alt+P (aunque esta terminal no esté activa)")
+
+
+def verificar_pausa():
+    """Bloquea el flujo hasta que se vuelva a pulsar Ctrl+Alt+P."""
+    if not EVENTO_PAUSA.is_set():
+        return
+    print("⏸️ Pausado. CTRL+ALT+P para continuar...")
+    while EVENTO_PAUSA.is_set():
+        time.sleep(0.1)
+    print("▶️ Continuando...")
 
 
 # ============================================================
@@ -733,6 +804,78 @@ def _anotar_captura_para_chatbot(imagen, elementos):
     return anotada
 
 
+CURSORES_SISTEMA = {
+    nombre: win32gui.LoadCursor(0, getattr(win32con, nombre))
+    for nombre in (
+        'IDC_ARROW', 'IDC_IBEAM', 'IDC_WAIT',
+        'IDC_APPSTARTING', 'IDC_HAND', 'IDC_NO',
+    )
+}
+NOMBRES_CURSOR = {
+    handle: nombre.replace('IDC_', '').lower()
+    for nombre, handle in CURSORES_SISTEMA.items()
+}
+
+
+def estado_cursor():
+    """Devuelve (nombre, handle, posición) del cursor actual de Windows."""
+    visible, hcursor, posicion = win32gui.GetCursorInfo()
+    if not visible:
+        return 'invisible', hcursor, posicion
+    nombre = NOMBRES_CURSOR.get(hcursor, f'custom:{hcursor}')
+    return nombre, hcursor, posicion
+
+
+def esperar_envio_chatbot(timeout=TIMEOUT_ENVIAR_CHATBOT):
+    """Espera a que el cursor sobre Enviar deje de ser de ocupado."""
+    if not coordenadas.get('ENVIAR'):
+        return False
+    px, py = coordenadas['ENVIAR']
+    pyautogui.moveTo(px, py)
+    inicio = time.time()
+    while time.time() - inicio < timeout:
+        verificar_pausa()
+        estado, _, _ = estado_cursor()
+        if estado in ('arrow', 'hand'):
+            return True
+        if estado in ('wait', 'appstarting', 'no'):
+            time.sleep(ESPERA_CURSOR_CHATBOT)
+            continue
+        print(f"   ⏳ Cursor '{estado}' sobre Enviar; esperando...")
+        time.sleep(ESPERA_CURSOR_CHATBOT)
+    return False
+
+
+def esperar_texto_chatbot(timeout=TIMEOUT_RESPUESTA_CHATBOT):
+    """Espera a que aparezca el cursor de texto sobre la respuesta."""
+    if not coordenadas.get('INICIO') or not coordenadas.get('FINAL'):
+        return False
+    sx, sy = coordenadas['INICIO']
+    ex, ey = coordenadas['FINAL']
+    pyautogui.moveTo((sx + ex) // 2, (sy + ey) // 2)
+    inicio = time.time()
+    while time.time() - inicio < timeout:
+        verificar_pausa()
+        estado, _, _ = estado_cursor()
+        if estado in ('ibeam', 'hand'):
+            time.sleep(ESPERA_TEXTO_CHATBOT)
+            return True
+        time.sleep(ESPERA_CURSOR_CHATBOT)
+    return False
+
+
+def _copiar_region_respuesta():
+    """Selecciona INICIO..FINAL y devuelve lo que hay en el portapapeles."""
+    sx, sy = coordenadas['INICIO']
+    ex, ey = coordenadas['FINAL']
+    pyautogui.click(sx, sy); time.sleep(0.1)
+    pyautogui.moveTo(sx, sy); pyautogui.mouseDown()
+    pyautogui.moveTo(ex, ey, duration=0.1); pyautogui.mouseUp()
+    time.sleep(0.1)
+    pyautogui.hotkey('ctrl', 'c'); time.sleep(0.1)
+    return (pyperclip.paste() or '').strip()
+
+
 def pegar_contexto_en_chatbot(payload):
     """Pega la captura anotada y el parseado de esa captura en el mismo mensaje."""
     try:
@@ -760,25 +903,38 @@ def pegar_contexto_en_chatbot(payload):
 
 
 def enviar_pregunta_chatbot():
+    global ULTIMA_RESPUESTA_CHATBOT
     try:
+        if not esperar_envio_chatbot():
+            print("⚠️ El cursor no indicó Enviar disponible; se envía igual.")
         pyautogui.click(*coordenadas['ENVIAR'])
+        ULTIMA_RESPUESTA_CHATBOT = None
         return True
-    except Exception:
+    except Exception as e:
+        print(f"❌ Error al enviar al chatbot: {e}")
         return False
 
 
 def obtener_respuesta_chatbot():
+    global ULTIMA_RESPUESTA_CHATBOT
     try:
-        pyautogui.click(*coordenadas['INICIO']); time.sleep(0.1)
-        sx, sy = coordenadas['INICIO']
-        ex, ey = coordenadas['FINAL']
-        pyautogui.moveTo(sx, sy); pyautogui.mouseDown()
-        pyautogui.moveTo(ex, ey, duration=0.1); pyautogui.mouseUp()
-        time.sleep(0.1)
-        pyautogui.hotkey('ctrl', 'c'); time.sleep(0.1)
-        msg = pyperclip.paste()
-        return msg if msg.strip() else None
-    except Exception:
+        if not esperar_texto_chatbot():
+            print("⚠️ No apareció cursor de texto; se intenta copiar igual.")
+
+        # 0.4 s tras ver el texto. Si aún está a medias, un par de reintentos
+        # cortos; no volvemos a esperar 3 s fijos.
+        for intento in range(3):
+            verificar_pausa()
+            msg = _copiar_region_respuesta()
+            if (msg and msg != ULTIMA_RESPUESTA_CHATBOT
+                    and ACCION_CHATBOT_RE.search(msg)):
+                ULTIMA_RESPUESTA_CHATBOT = msg
+                return msg
+            if intento < 2:
+                time.sleep(ESPERA_TEXTO_CHATBOT)
+        return None
+    except Exception as e:
+        print(f"❌ Error al leer la respuesta del chatbot: {e}")
         return None
 
 
@@ -917,6 +1073,7 @@ def automatizacion_completa():
         acciones_fallidas = []
 
         while True:
+            verificar_pausa()
             if FINISHED_FLAG:
                 print("🏁 Detenido por fin de asignación")
                 break
@@ -1003,8 +1160,7 @@ def automatizacion_completa():
                 continue
             time.sleep(0.1)
             enviar_pregunta_chatbot()
-            print("⏳ Esperando respuesta...")
-            time.sleep(3)
+            print("⏳ Esperando respuesta (cursor sobre Enviar / texto)...")
 
             # 4. Obtener respuesta
             msg = obtener_respuesta_chatbot()
@@ -1035,6 +1191,7 @@ def automatizacion_completa():
             reintentos_bloqueo = 0  # resetear tras éxito
 
             # 6. Ejecutar
+            verificar_pausa()
             if FLUJO_ACTUAL == 'ASSIGNMENTS':
                 # Reúne las acciones que responden la pregunta. Solo se avanza
                 # si todas se aplicaron de verdad sobre la captura actual.
@@ -1634,6 +1791,7 @@ def mostrar_menu():
     print("5. Copiar prompt del chatbot al portapapeles")
     print("6. Verificar/calibrar escala de clics")
     print("7. Salir")
+    print("⏸️  Pausa global: Ctrl+Alt+P (aunque esta terminal no esté activa)")
     while True:
         op = input("\nOpción (1-7): ").strip()
         if op in '1234567':
@@ -1641,6 +1799,7 @@ def mostrar_menu():
 
 def main():
     global FLUJO_ACTUAL
+    iniciar_monitor_pausa()
     print("El detector se carga al calibrar o iniciar una ejecución. Florence-2 es opcional y está desactivado por defecto.\n")
 
     # Intentar cargar coordenadas persistidas
