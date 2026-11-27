@@ -105,6 +105,8 @@ MODULOS_PENDIENTES = []
 # se usa Alt+Tab; VENTANA_ACTIVA evita pulsarlo cuando ya estamos donde toca.
 DOS_MONITORES = True
 VENTANA_ACTIVA = 'CUESTIONARIO'
+HWND_CUESTIONARIO = None
+HWND_CHATBOT = None
 MARCADOR_REALIZADOS = 'Further Study Recharge and Study Mode assignments'
 SMARTBOOK_RE = re.compile(r'\bCh\s+(\d+)\s+SmartBook\b', re.IGNORECASE)
 
@@ -278,6 +280,13 @@ def capturar_pantalla_inmediata():
     except Exception as e:
         print(f"❌ Error en captura inmediata: {e}")
         return False
+
+
+def capturar_pagina_automatica():
+    """Un monitor: captura directa. Dos: Snipping en el monitor del cursor."""
+    if DOS_MONITORES:
+        return capturar_y_copiar_pantalla()
+    return capturar_pantalla_inmediata()
 
 
 # ============================================================
@@ -899,13 +908,61 @@ def _copiar_region_respuesta():
     return (pyperclip.paste() or '').strip()
 
 
+def _ventana_actual():
+    try:
+        return win32gui.GetForegroundWindow()
+    except Exception:
+        return None
+
+
+def _registrar_ventana(destino, hwnd):
+    global HWND_CUESTIONARIO, HWND_CHATBOT
+    if destino == 'CUESTIONARIO':
+        HWND_CUESTIONARIO = hwnd
+    else:
+        HWND_CHATBOT = hwnd
+
+
 def _cambiar_ventana(destino):
-    """Alterna cuestionario/chatbot con Alt+Tab solo si hay un monitor."""
+    """Alterna con Alt+Tab solo con un monitor, comprobando el foco real."""
     global VENTANA_ACTIVA
-    if DOS_MONITORES or VENTANA_ACTIVA == destino:
+    if DOS_MONITORES:
         return
-    pyautogui.hotkey('alt', 'tab')
-    time.sleep(ALT_TAB_ESPERA)
+
+    actual = _ventana_actual()
+    esperado = HWND_CUESTIONARIO if destino == 'CUESTIONARIO' else HWND_CHATBOT
+
+    if esperado is None:
+        # Todavía no conocemos esa ventana: si el estado ya apunta aquí no
+        # hacemos nada; si no, alternamos y registramos lo que quede delante.
+        if VENTANA_ACTIVA == destino:
+            return
+        for _ in range(3):
+            anterior = actual
+            pyautogui.hotkey('alt', 'tab')
+            time.sleep(ALT_TAB_ESPERA)
+            actual = _ventana_actual()
+            if actual and actual != anterior:
+                break
+        _registrar_ventana(destino, actual)
+        VENTANA_ACTIVA = destino
+        return
+
+    # Aunque VENTANA_ACTIVA diga otra cosa, si el foco real no es el esperado
+    # hay que alternar. Así un tooltip o Snipping no deja el cambio a medias.
+    for _ in range(3):
+        if actual == esperado:
+            break
+        pyautogui.hotkey('alt', 'tab')
+        time.sleep(ALT_TAB_ESPERA)
+        actual = _ventana_actual()
+    if actual != esperado:
+        try:
+            win32gui.ShowWindow(esperado, win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(esperado)
+            time.sleep(ALT_TAB_ESPERA)
+        except Exception:
+            pass
     VENTANA_ACTIVA = destino
 
 
@@ -1426,7 +1483,9 @@ def automatizacion_completa():
             else:
                 pyautogui.click(*coordenadas['ENFOCAR'])
                 time.sleep(0.1)
-                captura_ok = capturar_y_copiar_pantalla()
+                captura_ok = capturar_pagina_automatica()
+            if not DOS_MONITORES:
+                _registrar_ventana('CUESTIONARIO', _ventana_actual())
             if not captura_ok:
                 n += 1; continue
 
