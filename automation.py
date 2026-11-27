@@ -48,6 +48,8 @@ coordenadas = {
     'High': None, 'Medium': None, 'Low': None,
     'PEGAR': None, 'ENVIAR': None, 'Next_Question': None,
     'ENFOCAR': None, 'INICIO': None, 'FINAL': None,
+    # Si se calibró a mano, sustituye el cálculo automático de escala/offset.
+    'CALIBRACION_CLICKS': None,
 }
 
 COORDENADAS_BASE = ['PEGAR', 'ENVIAR', 'ENFOCAR', 'Next_Question', 'INICIO', 'FINAL']
@@ -143,7 +145,22 @@ def _registrar_captura(img):
     ULTIMA_CAPTURA['ancho'] = img.size[0]
     ULTIMA_CAPTURA['alto'] = img.size[1]
     ULTIMA_CAPTURA['offset'] = (ox, oy)
-    ULTIMA_CAPTURA['escala'] = 1.0
+
+    # La captura del portapapeles viene en píxeles físicos; pyautogui puede
+    # moverse en coordenadas virtuales si el proceso no es DPI-aware. Usamos
+    # el ancho del monitor donde está el cursor para deduce la escala real.
+    escala = 1.0
+    if img.size[0] and mw:
+        escala = mw / img.size[0]
+        if not 0.25 <= escala <= 4.0:
+            print(f"⚠️ Escala de clics sospechosa ({escala:.3f}); se usa 1.0")
+            escala = 1.0
+    ULTIMA_CAPTURA['escala'] = escala
+    if DEBUG:
+        print(
+            f"📐 Captura {img.size[0]}x{img.size[1]} | monitor virtual "
+            f"{mw}x{mh} en ({ox},{oy}) | escala={escala:.3f}"
+        )
 
 
 def capturar_y_copiar_pantalla(activar_ventana=True):
@@ -249,38 +266,104 @@ def _elem_por_id(eid):
     return None
 
 
+def _punto_pantalla(punto):
+    """Convierte un centro de la captura a coordenadas de pyautogui."""
+    cx, cy = punto[0], punto[1]
+    cal = coordenadas.get('CALIBRACION_CLICKS')
+    if isinstance(cal, dict) and all(
+            k in cal for k in ('escala_x', 'escala_y', 'offset_x', 'offset_y')):
+        sx = float(cal['escala_x'])
+        sy = float(cal['escala_y'])
+        ox = float(cal['offset_x'])
+        oy = float(cal['offset_y'])
+    else:
+        sx = sy = float(ULTIMA_CAPTURA.get('escala') or 1.0)
+        ox, oy = ULTIMA_CAPTURA.get('offset', (0, 0))
+    return (int(round(ox + cx * sx)), int(round(oy + cy * sy)))
+
+
 def build_payload(elementos, flujo=None):
     lineas = []
     flujo = flujo or FLUJO_ACTUAL
+
+    comunes = (
+        "REGLAS GENERALES: Responde solo con acciones separadas por ';'. "
+        "Sin markdown ni explicaciones. Usa solo IDs numéricos de la lista. "
+        "El script gestiona la navegación: no pulses Next, Submit ni prioridad."
+    )
+
     if flujo == 'SMARTBOOK':
         nombre_flujo = 'SMARTBOOK (el script elige prioridad y pulsa Next)'
         recordatorio = (
-            'RECORDATORIO SMARTBOOK: Resuelve usando el enunciado y el texto de las opciones. '
-            'No elijas prioridad ni pulses Next; el script gestiona ambos. '
-            'Si aparece un bloqueo de recurso, sigue las instrucciones de bloqueo del prompt.'
+            'RECORDATORIO SMARTBOOK:\n'
+            '1. Resuelve la pregunta COMPLETA en esta respuesta: el script pulsa Next después de ejecutarla.\n'
+            '2. Opción única: C:id_del_texto. Multi-select: C:id1,id2,...\n'
+            '3. Fill in the blank: W:id:texto (o W!:id:texto si hace falta Enter).\n'
+            '4. Matching / drag & drop: la imagen decide DÓNDE va cada cosa y el texto decide QUÉ empareja. '
+            'Identifica el tile arrastrable y el hueco vacío (si una columna tiene cajas vacías, esa es el '
+            'destino y la otra es el banco de respuestas); el hueco puede estar a la derecha, izquierda, '
+            'arriba o abajo del texto, no siempre es el botón pegado a la etiqueta. '
+            'Devuelve TODAS las parejas en esta misma respuesta, separadas por ";": '
+            'D:origen>destino;D:origen2>destino2. Arrastra el elemento que la imagen muestra como tile '
+            '(asa/borde), sea la descripción larga o la etiqueta corta; si el texto está partido en varias '
+            'líneas, usa el fragmento del tile.\n'
+            '5. Bloqueo: si ves "Read about the concept", usa B:block_read;C:id; si no, B:scroll. '
+            'En la pantalla de lectura usa B:block_to_q;C:id_ToQuestions.\n'
+            '6. Error skippable: si ves "Correct Answer" pero NO "Before moving on" ni '
+            '"Select a concept resource", usa B:skip.'
         )
     elif flujo == 'ASSIGNMENTS':
         nombre_flujo = ('ASSIGNMENTS (interacción flexible; reanaliza después de cada paso; '
                         'B:question_done avanza a Next)')
         recordatorio = (
-            'RECORDATORIO ASSIGNMENTS: Usa el enunciado y las opciones del texto pegado para resolver. '
-            'Elige la acción adecuada para el tipo de respuesta (opciones, desplegable, input o arrastre). '
-            'Tras completar la pregunta, devuelve B:question_done para avanzar. '
-            'El script detecta el final con el indicador Part n of m y se detiene sin enviar el cuestionario: '
-            'no devuelvas B:finished, B:submit ni B:confirm. Si un control revela opciones al abrirse, '
-            'pide una nueva captura antes de elegir.'
+            'RECORDATORIO ASSIGNMENTS:\n'
+            '1. Responde una sola interacción por turno y espera la nueva captura.\n'
+            '2. Desplegables: si ves "(Click to select)", ábrelo con C:id; en la siguiente captura '
+            'lee las opciones y usa S:id:texto_exacto. No pulses el texto del menú con C:id.\n'
+            '3. Inputs: W:id:texto o W!:id:texto, un solo campo por turno.\n'
+            '4. Matching / drag & drop: la imagen decide el hueco y el texto decide el emparejamiento; '
+            'el hueco puede estar en cualquier dirección, no siempre junto a la etiqueta. Devuelve UN solo '
+            'D:origen>destino por turno.\n'
+            '5. Cuando la pregunta esté completa, devuelve B:question_done. El script avanza y detecta '
+            'el final sin enviar el cuestionario: no devuelvas B:submit, B:confirm ni B:finished.'
         )
     else:
         nombre_flujo = ('QUIZ (sin prioridad: responde y el script avanza; '
                         'al terminar se detiene sin enviar)')
         recordatorio = (
-            'RECORDATORIO QUIZ: Resuelve usando el enunciado y el texto de las opciones. '
-            'No pulses prioridad ni Next; el script avanza después de responder. '
-            'El script detecta el final por el contador o por el botón Submit y se detiene '
-            'sin enviar el cuestionario: no devuelvas B:finished, B:submit ni B:confirm.'
+            'RECORDATORIO QUIZ:\n'
+            '1. Opción única: C:id_del_texto. Multi-select: C:id1,id2,...\n'
+            '2. Matching / drag & drop: si aparece, incluye TODAS las parejas en la misma respuesta; '
+            'la imagen decide el hueco y el texto decide el emparejamiento.\n'
+            '3. No pulses Next ni Submit: el script avanza solo y detecta el final sin enviar. '
+            'No devuelvas B:submit, B:confirm ni B:finished.'
         )
+
     lineas.append(f'MODO DE CUESTIONARIO: {nombre_flujo}')
+    lineas.append(comunes)
     lineas.append(recordatorio)
+
+    textos = ' '.join(
+        (el.get('content') or '').lower()
+        for el in elementos
+        if el.get('type') == 'text'
+    )
+    if any(pista in textos for pista in (
+            'match each', 'match the', 'matching', 'drag', 'drop here',
+            'arrastr', 'emparej')):
+        cierre = (
+            'Devuelve un solo D:origen>destino por turno.'
+            if flujo == 'ASSIGNMENTS'
+            else 'Devuelve todas las parejas en esta misma respuesta, separadas por ";".'
+        )
+        lineas.append(
+            'TIPO DETECTADO: emparejar / arrastrar. No pulses el texto de la opción: '
+            'arrastra el tile al hueco vacío. Si una columna tiene cajas vacías, esa es el '
+            'destino y la otra es el banco de respuestas. Usa el texto para decidir qué empareja '
+            'y la imagen para ver dónde está el hueco (puede estar en cualquier dirección, '
+            'no necesariamente junto a la etiqueta). ' + cierre
+        )
+
     lineas.append('Elementos detectados:')
     for el in elementos:
         txt = el['content'][:120] if el['content'] else f"({el['type']})"
@@ -495,8 +578,12 @@ def ejecutar_accion_individual(accion):
         for eid in accion['ids']:
             el = _elem_por_id(eid)
             if el:
-                pyautogui.click(*el['center'])
-                print(f"🖱️ Click id={eid} → {el['center']} | {el['content'][:50]}")
+                px, py = _punto_pantalla(el['center'])
+                pyautogui.click(px, py)
+                print(
+                    f"🖱️ Click id={eid} → {el['center']} → pantalla ({px},{py}) "
+                    f"| {el['content'][:50]}"
+                )
                 time.sleep(0.1)
             else:
                 aplicada = False
@@ -507,11 +594,12 @@ def ejecutar_accion_individual(accion):
     if tipo == 'W':
         el = _elem_por_id(accion['id'])
         if el:
-            pyautogui.click(*el['center']); time.sleep(0.1)
+            px, py = _punto_pantalla(el['center'])
+            pyautogui.click(px, py); time.sleep(0.1)
             pyautogui.write(accion['texto'], interval=0.05)
             if accion.get('enter'):
                 pyautogui.press('enter')
-            print(f"⌨️ id={accion['id']} ← '{accion['texto']}'")
+            print(f"⌨️ id={accion['id']} en ({px},{py}) ← '{accion['texto']}'")
             aplicada = True
         else:
             print(f"❌ No existe id={accion['id']}")
@@ -523,11 +611,16 @@ def ejecutar_accion_individual(accion):
         o = _elem_por_id(accion['id_origen'])
         d = _elem_por_id(accion['id_destino'])
         if o and d:
-            pyautogui.moveTo(*o['center'], duration=0.5)
+            ox, oy = _punto_pantalla(o['center'])
+            dx, dy = _punto_pantalla(d['center'])
+            pyautogui.moveTo(ox, oy, duration=0.5)
             pyautogui.mouseDown(); time.sleep(0.1)
-            pyautogui.moveTo(*d['center'], duration=1)
+            pyautogui.moveTo(dx, dy, duration=1)
             pyautogui.mouseUp()
-            print(f"🔧 Drag {accion['id_origen']}→{accion['id_destino']}")
+            print(
+                f"🔧 Drag {accion['id_origen']}→{accion['id_destino']}: "
+                f"({ox},{oy}) → ({dx},{dy})"
+            )
             aplicada = True
         else:
             print("❌ Drag: faltan ids")
@@ -540,11 +633,15 @@ def ejecutar_accion_individual(accion):
         if el:
             # Al pegar la captura en el chatbot, el desplegable puede cerrarse.
             # Reabrirlo y elegir por texto evita depender de IDs efímeros del menú.
-            pyautogui.click(*el['center'])
+            px, py = _punto_pantalla(el['center'])
+            pyautogui.click(px, py)
             time.sleep(0.15)
             pyautogui.write(accion['opcion'], interval=0.02)
             pyautogui.press('enter')
-            print(f"🧾 Selección en desplegable id={accion['id']}: {accion['opcion']}")
+            print(
+                f"🧾 Selección en desplegable id={accion['id']} en ({px},{py}): "
+                f"{accion['opcion']}"
+            )
             aplicada = True
         else:
             print(f"❌ No existe id={accion['id']} para el desplegable")
@@ -759,7 +856,8 @@ def _next_es_submit():
         texto = (el.get('content') or '').strip().lower()
         if not texto.startswith(('submit', 'enviar', 'entregar')):
             continue
-        x0, y0, x1, y1 = el.get('bbox') or (0, 0, 0, 0)
+        x0, y0 = _punto_pantalla((el.get('bbox') or (0, 0, 0, 0))[:2])
+        x1, y1 = _punto_pantalla((el.get('bbox') or (0, 0, 0, 0))[2:4])
         if (x0 - margen <= sx <= x1 + margen
                 and y0 - margen <= sy <= y1 + margen):
             return True
@@ -1120,6 +1218,191 @@ def borrar_coordenadas_json():
         coordenadas[k] = None
 
 
+def probar_conversion_clics():
+    """Muestra el clic antiguo frente al convertido, sin modificar nada."""
+    global ELEMENTOS_ACTUALES
+
+    if not coordenadas.get('ENFOCAR'):
+        print("❌ Primero calibra las coordenadas UI (opción 1), incluido ENFOCAR.")
+        return
+    if detector is None and not configurar_detector(USAR_FLORENCE, USAR_PADDLEOCR):
+        return
+    if not capturar_y_copiar_pantalla():
+        print("❌ No se pudo capturar la pantalla del cuestionario.")
+        return
+
+    ELEMENTOS_ACTUALES = detector.detect(
+        'temp_capture.png', profile=_perfil_detector())
+    if not ELEMENTOS_ACTUALES:
+        print("❌ No se detectaron elementos en la captura.")
+        return
+
+    print("\nElige un elemento visible para la prueba:")
+    for el in ELEMENTOS_ACTUALES:
+        contenido = el['content'][:80] if el['content'] else f"({el['type']})"
+        print(f"[{el['id']}] {el['type']}: {contenido} | centro={el['center']}")
+
+    while True:
+        entrada = input("\nID del elemento de prueba (o 'q' para cancelar): ").strip().lower()
+        if entrada == 'q':
+            print("Prueba cancelada.")
+            return
+        try:
+            eid = int(entrada)
+        except ValueError:
+            print("Escribe un ID numérico de la lista.")
+            continue
+        el = _elem_por_id(eid)
+        if not el:
+            print(f"No existe el ID {eid} en esta captura.")
+            continue
+        break
+
+    crudo = tuple(el['center'])
+    convertido = _punto_pantalla(crudo)
+    posicion_original = tuple(pyautogui.position())
+
+    cal = coordenadas.get('CALIBRACION_CLICKS')
+    if isinstance(cal, dict):
+        escala_texto = (f"escala_x={cal['escala_x']:.3f}, "
+                        f"escala_y={cal['escala_y']:.3f}, "
+                        f"offset=({cal['offset_x']},{cal['offset_y']}) (manual)")
+    else:
+        escala_texto = (f"escala={ULTIMA_CAPTURA['escala']:.3f}, "
+                        f"offset={ULTIMA_CAPTURA['offset']} (automática)")
+
+    print("\nPRUEBA DE CONVERSIÓN")
+    print(f"   {escala_texto}")
+    print(f"   Centro del [{eid}] en la captura: {crudo}")
+    print(f"   Coordenada SIN convertir (como antes): {crudo}")
+    print(f"   Coordenada CON convertido (como ahora): {convertido}")
+    print("   Moveré el cursor a cada punto. NO se hará clic.")
+
+    resultados = []
+    for etiqueta, punto in (
+            ("SIN convertir", crudo),
+            ("CON convertido", convertido)):
+        pyautogui.moveTo(punto[0], punto[1], duration=0.3)
+        time.sleep(0.4)
+        respuesta = input(
+            f"¿El cursor está sobre [{eid}] con {etiqueta} {punto}? (s/n): "
+        ).strip().lower()
+        resultados.append(respuesta == 's')
+
+    pyautogui.moveTo(posicion_original[0], posicion_original[1], duration=0.2)
+    if resultados[0] and resultados[1]:
+        print("✅ Ambos puntos caen igual: en este estado no hay desajuste.")
+    elif not resultados[0] and resultados[1]:
+        print("✅ Confirmado: el punto SIN convertir fallaba y el convertido acierta.")
+    else:
+        print("⚠️ Resultado no claro. Prueba con otro ID o usa la calibración manual.")
+
+
+def calibrar_escala_clics():
+    """Ajusta la conversión entre píxeles de captura y coordenadas de pyautogui."""
+    global ELEMENTOS_ACTUALES
+
+    if not coordenadas.get('ENFOCAR'):
+        print("❌ Primero calibra las coordenadas UI (opción 1), incluido ENFOCAR.")
+        return
+
+    print("\nCALIBRACIÓN DE CLICS")
+    print("1. Automática (recalcula con el monitor activo; borra calibración manual)")
+    print("2. Manual con dos puntos en pantalla")
+    print("3. Probar conversión con un punto (no modifica nada)")
+    opcion = input("Elige 1, 2 o 3: ").strip()
+    if opcion == '3':
+        probar_conversion_clics()
+        return
+    if opcion == '1':
+        coordenadas['CALIBRACION_CLICKS'] = None
+        guardar_coordenadas_json()
+        print("✅ Calibración automática activada.")
+        print(f"   {ULTIMA_CAPTURA['ancho']}x{ULTIMA_CAPTURA['alto']} de captura → "
+              f"escala={ULTIMA_CAPTURA['escala']:.3f}, "
+              f"offset={ULTIMA_CAPTURA['offset']}")
+        return
+    if opcion != '2':
+        print("❌ Opción inválida")
+        return
+
+    if detector is None and not configurar_detector(USAR_FLORENCE, USAR_PADDLEOCR):
+        return
+    if not capturar_y_copiar_pantalla():
+        print("❌ No se pudo capturar la pantalla del cuestionario.")
+        return
+
+    ELEMENTOS_ACTUALES = detector.detect(
+        'temp_capture.png', profile=_perfil_detector())
+    if len(ELEMENTOS_ACTUALES) < 2:
+        print("❌ La captura tiene menos de dos elementos; abre más contenido y repite.")
+        return
+
+    print("\nElige dos elementos visibles, separados en X e Y si es posible.")
+    for el in ELEMENTOS_ACTUALES:
+        contenido = el['content'][:80] if el['content'] else f"({el['type']})"
+        print(f"[{el['id']}] {el['type']}: {contenido} | centro={el['center']}")
+
+    puntos = []
+    for numero in (1, 2):
+        while True:
+            entrada = input(
+                f"\nID del elemento {numero} (o 'q' para cancelar): ").strip().lower()
+            if entrada == 'q':
+                print("Calibración cancelada.")
+                return
+            try:
+                eid = int(entrada)
+            except ValueError:
+                print("Escribe un ID numérico de la lista.")
+                continue
+            el = _elem_por_id(eid)
+            if not el:
+                print(f"No existe el ID {eid} en esta captura.")
+                continue
+            break
+
+        print(f"Centro del [{eid}] en la captura: {el['center']}")
+        input(
+            "Coloca el cursor real sobre ESE MISMO elemento en pantalla "
+            "y pulsa Enter..."
+        )
+        cursor = pyautogui.position()
+        puntos.append((tuple(el['center']), (cursor[0], cursor[1])))
+
+    (c1x, c1y), (p1x, p1y) = puntos[0]
+    (c2x, c2y), (p2x, p2y) = puntos[1]
+    automatica = float(ULTIMA_CAPTURA.get('escala') or 1.0)
+
+    escala_x = ((p2x - p1x) / (c2x - c1x)
+                if abs(c2x - c1x) > 20 else automatica)
+    escala_y = ((p2y - p1y) / (c2y - c1y)
+                if abs(c2y - c1y) > 20 else automatica)
+    for nombre, valor in (('X', escala_x), ('Y', escala_y)):
+        if not 0.25 <= valor <= 4.0:
+            print(f"⚠️ Escala {nombre} sospechosa ({valor:.3f}); se usa la automática.")
+            if nombre == 'X':
+                escala_x = automatica
+            else:
+                escala_y = automatica
+
+    offset_x = round(p1x - c1x * escala_x)
+    offset_y = round(p1y - c1y * escala_y)
+    coordenadas['CALIBRACION_CLICKS'] = {
+        'escala_x': escala_x,
+        'escala_y': escala_y,
+        'offset_x': offset_x,
+        'offset_y': offset_y,
+    }
+    guardar_coordenadas_json()
+    print("✅ Calibración manual guardada:")
+    print(f"   escala_x={escala_x:.4f} | escala_y={escala_y:.4f}")
+    print(f"   offset=({offset_x},{offset_y})")
+    print(f"   comprobación [{puntos[0][0]}] → "
+          f"({round(offset_x + c1x * escala_x)},"
+          f"{round(offset_y + c1y * escala_y)})")
+
+
 def configurar_detector(use_florence, use_paddleocr=True):
     """Carga el detector si cambian Florence o el motor OCR."""
     global detector, USAR_FLORENCE, USAR_PADDLEOCR
@@ -1349,10 +1632,11 @@ def mostrar_menu():
     print("3. Borrar coordenadas guardadas")
     print("4. Calibrar threshold del parser")
     print("5. Copiar prompt del chatbot al portapapeles")
-    print("6. Salir")
+    print("6. Verificar/calibrar escala de clics")
+    print("7. Salir")
     while True:
-        op = input("\nOpción (1-6): ").strip()
-        if op in '123456':
+        op = input("\nOpción (1-7): ").strip()
+        if op in '1234567':
             return op
 
 def main():
@@ -1364,6 +1648,8 @@ def main():
         print(f"✅ Coordenadas cargadas desde {COORDENADAS_FILE}:")
         for k, v in coordenadas.items():
             print(f"   {k}: {v}")
+        if coordenadas.get('CALIBRACION_CLICKS'):
+            print("   ↳ calibración de clics activa (opción 6 para cambiarla)")
         print()
     else:
         print(f"⚠️ No hay coordenadas en {COORDENADAS_FILE} o están incompletas.")
@@ -1417,6 +1703,8 @@ def main():
         elif op == '4':
             calibrar_threshold()
         elif op == '6':
+            calibrar_escala_clics()
+        elif op == '7':
             print("👋 ¡Hasta luego!")
             break
 
