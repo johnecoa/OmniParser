@@ -41,6 +41,15 @@ INTERVALO_DETENCION = 0.05
 EVENTO_DETENCION = threading.Event()
 _DETENCION_HILO_INICIADO = False
 ULTIMA_RESPUESTA_CHATBOT = None
+FIN_CHATBOT_RE = re.compile(
+    r'\b(?:'
+    r'finalizado|finalizada|finished|finish'
+    r'|completado|completada|completed'
+    r'|no\s+(?:hay|more)\s+(?:más\s+)?preguntas'
+    r'|no\s+more\s+questions'
+    r'|end|done|fin'
+    r')\b',
+    re.IGNORECASE)
 ACCION_CHATBOT_RE = re.compile(
     r'(?:^|;)\s*(?:'
     r'C:\s*\d+'
@@ -533,6 +542,13 @@ def _scroll_y_re_detectar(elementos, max_intentos=SCROLL_MAX_INTENTOS):
 # ============================================================
 # PARSER
 # ============================================================
+def _mensaje_indica_fin(mensaje):
+    """Detecta textos de cierre aunque no usen el formato de acción B:..."""
+    if not mensaje:
+        return False
+    return bool(FIN_CHATBOT_RE.search(mensaje))
+
+
 def procesar_mensaje_chatbot(mensaje):
     if not mensaje or not mensaje.strip():
         return None
@@ -1157,15 +1173,24 @@ def automatizacion_completa():
             # 4. Obtener respuesta
             msg = obtener_respuesta_chatbot()
             if not msg:
-                print("❌ Sin respuesta")
-                n += 1; continue
+                print("❌ Sin respuesta del chatbot tras los intentos")
+                print("🏁 Se detiene la automatización.")
+                FINISHED_FLAG = True
+                break
             print(f"📨 Chatbot: {msg[:200]}")
+
+            if _mensaje_indica_fin(msg):
+                print("🏁 El chatbot indicó que terminó; se detiene la automatización.")
+                FINISHED_FLAG = True
+                break
 
             # 5. Parsear
             accion = procesar_mensaje_chatbot(msg)
             if not accion:
-                print("❌ No se pudo parsear")
-                n += 1; continue
+                print("❌ No se pudo parsear la respuesta del chatbot")
+                print("🏁 Se detiene la automatización.")
+                FINISHED_FLAG = True
+                break
             if DEBUG:
                 print(f"🧩 Acciones parseadas: {accion}")
 
