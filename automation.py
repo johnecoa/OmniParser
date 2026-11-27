@@ -33,6 +33,7 @@ ESPERA_TEXTO_CHATBOT = 0
 TIMEOUT_ENVIAR_CHATBOT = 20
 TIMEOUT_RESPUESTA_CHATBOT = 60
 VERIFICAR_CADA_N_PREGUNTAS = 3
+ALT_TAB_ESPERA = 0.35
 
 # Detención global: Ctrl + Alt + P. Se consulta con GetAsyncKeyState, así que
 # funciona aunque la terminal de Conda no tenga el foco.
@@ -94,7 +95,18 @@ USAR_FLORENCE = False
 USAR_PADDLEOCR = True
 COORDENADAS_FILE = 'coordenadas_ui.json'
 ELEMENTOS_ACTUALES = []
+# FINISHED_FLAG solo detiene el bucle; COMPLETADO_FLAG identifica un final real
+# (pantalla de "great work") y habilita la cadena posterior de SmartBooks.
 FINISHED_FLAG = False
+COMPLETADO_FLAG = False
+DETENCION_MANUAL_FLAG = False
+MODULOS_PENDIENTES = []
+# Con 2 monitores cada ventana vive en el suyo y no se alterna. Con 1 monitor
+# se usa Alt+Tab; VENTANA_ACTIVA evita pulsarlo cuando ya estamos donde toca.
+DOS_MONITORES = True
+VENTANA_ACTIVA = 'CUESTIONARIO'
+MARCADOR_REALIZADOS = 'Further Study Recharge and Study Mode assignments'
+SMARTBOOK_RE = re.compile(r'\bCh\s+(\d+)\s+SmartBook\b', re.IGNORECASE)
 
 
 # ============================================================
@@ -887,6 +899,24 @@ def _copiar_region_respuesta():
     return (pyperclip.paste() or '').strip()
 
 
+def _cambiar_ventana(destino):
+    """Alterna cuestionario/chatbot con Alt+Tab solo si hay un monitor."""
+    global VENTANA_ACTIVA
+    if DOS_MONITORES or VENTANA_ACTIVA == destino:
+        return
+    pyautogui.hotkey('alt', 'tab')
+    time.sleep(ALT_TAB_ESPERA)
+    VENTANA_ACTIVA = destino
+
+
+def cambiar_a_chatbot():
+    _cambiar_ventana('CHATBOT')
+
+
+def cambiar_a_cuestionario():
+    _cambiar_ventana('CUESTIONARIO')
+
+
 def pegar_contexto_en_chatbot(payload):
     """Pega la captura anotada y el parseado de esa captura en el mismo mensaje."""
     try:
@@ -898,6 +928,7 @@ def pegar_contexto_en_chatbot(payload):
             print("   Comprueba que pywin32 esté instalado: pip install pywin32")
             return False
 
+        cambiar_a_chatbot()
         x, y = coordenadas['PEGAR']
         pyautogui.click(x, y); time.sleep(0.1)
         pyautogui.click(x, y); time.sleep(0.1)
@@ -945,6 +976,10 @@ def obtener_respuesta_chatbot():
     except Exception as e:
         print(f"❌ Error al leer la respuesta del chatbot: {e}")
         return None
+    finally:
+        # Tras copiar la respuesta volvemos al cuestionario; el siguiente
+        # ciclo capturará esa ventana, no el chat.
+        cambiar_a_cuestionario()
 
 
 # ============================================================
@@ -1029,6 +1064,279 @@ def _next_es_submit():
     return False
 
 
+# ============================================================
+# FLUJO POST-FINALIZACIÓN: BACK TO ASSIGNMENTS + SMARTBOOKS
+# ============================================================
+def _textos_captura_actual():
+    """Texto OCR de temp_capture.png en coordenadas de la captura."""
+    imagen = cv2.imread('temp_capture.png')
+    if imagen is None:
+        return []
+    return procesar_imagen_automatica(imagen, 0, 0)
+
+
+def _caja_tokens(textos, tokens, tolerancia_y=25, max_separacion=600):
+    """Localiza una frase por sus palabras clave en la misma línea."""
+    normalizados = []
+    for t in textos:
+        limpio = re.sub(r'[^a-z0-9]', '', (t.get('texto') or '').lower())
+        if limpio:
+            normalizados.append({
+                'texto': limpio, 'x': t['x'], 'y': t['y'],
+                'ancho': t['ancho'], 'alto': t['alto'],
+            })
+    tokens = [re.sub(r'[^a-z0-9]', '', str(p).lower()) for p in tokens]
+    tokens = [p for p in tokens if p]
+    if not tokens:
+        return None
+
+    for inicio in normalizados:
+        if inicio['texto'] != tokens[0]:
+            continue
+        encontrados = [inicio]
+        for token in tokens[1:]:
+            ultimo = encontrados[-1]
+            candidatos = [
+                u for u in normalizados
+                if u['texto'] == token
+                and abs(u['y'] - inicio['y']) <= tolerancia_y
+                and u['x'] > ultimo['x']
+                and (u['x'] - ultimo['x']) <= max_separacion
+            ]
+            if not candidatos:
+                break
+            encontrados.append(candidatos[0])
+        if len(encontrados) == len(tokens):
+            x0 = min(u['x'] for u in encontrados)
+            x1 = max(u['x'] + u['ancho'] for u in encontrados)
+            y0 = min(u['y'] for u in encontrados)
+            y1 = max(u['y'] + u['alto'] for u in encontrados)
+            return (x0, y0, x1, y1)
+    return None
+
+
+def _componentes_azules(imagen):
+    """Bloques azules de la captura (botones de la página)."""
+    if imagen is None:
+        return []
+    b, g, r = cv2.split(imagen.astype(int))
+    mask = ((b > 120) & (b > g + 35) & (b > r + 20) & (g > 50)).astype('uint8')
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    componentes = []
+    for x, y, w, h, area in stats[1:]:
+        if area >= 100 and w >= 15 and h >= 8:
+            componentes.append({
+                'x': int(x), 'y': int(y), 'w': int(w), 'h': int(h),
+                'area': int(area),
+            })
+    return componentes
+
+
+def _clic_caja(caja):
+    """Convierte una caja de la captura a pantalla y hace clic en su centro."""
+    x0, y0, x1, y1 = caja
+    punto = _punto_pantalla(((x0 + x1) / 2, (y0 + y1) / 2))
+    pyautogui.click(*punto)
+    return punto
+
+
+def _capturar_pagina():
+    """Captura el monitor de la página, no el del chatbot."""
+    if coordenadas.get('ENFOCAR'):
+        pyautogui.moveTo(*coordenadas['ENFOCAR'])
+        time.sleep(0.1)
+    return capturar_pantalla_inmediata()
+
+
+def _confirmar_pantalla_completada(intentos=10, espera=1.0):
+    """¿La página muestra la pantalla final? Reintenta mientras carga."""
+    frases = ('great work', "you've completed", 'you have completed',
+              'completed this assignment', 'completed this quiz',
+              'all questions answered')
+    for _ in range(intentos):
+        if not _capturar_pagina():
+            return False
+        textos = _textos_captura_actual()
+        if _caja_tokens(textos, ['back', 'assignments']):
+            return True
+        junto = ' '.join((t.get('texto') or '').lower() for t in textos)
+        if any(frase in junto for frase in frases):
+            return True
+        time.sleep(espera)
+    return False
+
+
+def volver_a_assignments():
+    """Pulsa 'Back to Assignments' localizándolo por OCR en la captura."""
+    if not _capturar_pagina():
+        print("❌ No se pudo capturar la pantalla para buscar 'Back to Assignments'.")
+        return False
+    caja = _caja_tokens(_textos_captura_actual(), ['back', 'assignments'])
+    if not caja:
+        print("❌ No se encontró 'Back to Assignments' en la captura.")
+        return False
+    _clic_caja(caja)
+    time.sleep(1.0)
+    return True
+
+
+def copiar_pagina_completa():
+    """Ctrl+A/Ctrl+C sobre la página y devuelve el texto del portapapeles."""
+    def _copiar():
+        pyautogui.hotkey('ctrl', 'a')
+        time.sleep(0.15)
+        pyautogui.hotkey('ctrl', 'c')
+        time.sleep(0.2)
+        return (pyperclip.paste() or '').strip()
+
+    try:
+        texto = _copiar()
+        if ('assignments' not in texto.lower() and coordenadas.get('ENFOCAR')):
+            pyautogui.click(*coordenadas['ENFOCAR'])
+            time.sleep(0.2)
+            texto = _copiar()
+        return texto
+    except Exception as e:
+        print(f"❌ No se pudo copiar la página: {e}")
+        return ''
+
+
+def obtener_smartbooks_pendientes(texto):
+    """SmartBooks antes del marcador de 'Further Study' (aún por hacer)."""
+    if not texto:
+        return []
+    pos = texto.lower().find(MARCADOR_REALIZADOS.lower())
+    pendiente = texto[:pos] if pos >= 0 else texto
+    nombres = []
+    for m in SMARTBOOK_RE.finditer(pendiente):
+        nombre = f'Ch {int(m.group(1))} SmartBook'
+        if nombre not in nombres:
+            nombres.append(nombre)
+    return nombres
+
+
+def _localizar_fila_smartbook(nombre):
+    """Busca la fila y su botón azul, desplazando la página si hace falta."""
+    partes = nombre.split()
+    _capturar_pagina()  # deja el cursor en la página antes de hacer scroll
+    pyautogui.scroll(5000)  # empezar desde arriba
+    time.sleep(0.3)
+    for _ in range(12):
+        verificar_detencion()
+        if not _capturar_pagina():
+            return None, None
+        textos = _textos_captura_actual()
+        caja = _caja_tokens(textos, partes)
+        if caja:
+            x1 = caja[2]
+            y0, y1 = caja[1], caja[3]
+            botones = [
+                b for b in _componentes_azules(cv2.imread('temp_capture.png'))
+                if b['x'] > x1 + 50
+                and 20 <= b['w'] <= 120
+                and 1000 <= b['area'] <= 20000
+                and b['y'] <= y1 + 60
+                and b['y'] + b['h'] >= y0 - 60
+            ]
+            if botones:
+                boton = min(botones, key=lambda b: abs(
+                    (b['y'] + b['h'] / 2) - (y0 + y1) / 2))
+                return caja, boton
+        pyautogui.scroll(-600)
+        time.sleep(0.35)
+    return None, None
+
+
+def abrir_smartbook(nombre):
+    """Fila -> botón azul -> Begin -> Start Questions."""
+    _, boton = _localizar_fila_smartbook(nombre)
+    if not boton:
+        print(f"❌ No se encontró '{nombre}' o su botón azul; se omite.")
+        return False
+    _clic_caja((boton['x'], boton['y'],
+                boton['x'] + boton['w'], boton['y'] + boton['h']))
+    time.sleep(1.0)
+
+    if not _capturar_pagina():
+        return False
+    grandes = [
+        b for b in _componentes_azules(cv2.imread('temp_capture.png'))
+        if b['w'] >= 200 and b['area'] >= 8000 and b['y'] > 300
+    ]
+    if grandes:
+        boton_begin = max(grandes, key=lambda b: b['area'])
+        caja = (boton_begin['x'], boton_begin['y'],
+                boton_begin['x'] + boton_begin['w'],
+                boton_begin['y'] + boton_begin['h'])
+    else:
+        caja = _caja_tokens(_textos_captura_actual(), ['begin'])
+    if not caja:
+        print("❌ No se encontró 'Begin'.")
+        return False
+    _clic_caja(caja)
+    time.sleep(1.0)
+
+    if not _capturar_pagina():
+        return False
+    caja = _caja_tokens(_textos_captura_actual(), ['start', 'questions'])
+    if not caja:
+        print("❌ No se encontró 'Start Questions'.")
+        return False
+    _clic_caja(caja)
+    time.sleep(1.0)
+    return True
+
+
+def flujo_post_finalizacion():
+    """Vuelve a Assignments y ejecuta los SmartBooks pendientes en orden."""
+    global FLUJO_ACTUAL, DETENCION_MANUAL_FLAG, MODULOS_PENDIENTES
+    print("\n" + "=" * 60)
+    print("🔁 POST-FINALIZACIÓN: volver a Assignments y hacer SmartBooks")
+    print("=" * 60)
+
+    if not volver_a_assignments():
+        return
+
+    texto = copiar_pagina_completa()
+    if not texto:
+        print("❌ Portapapeles vacío; no se puede obtener la lista de módulos.")
+        return
+    print(f"📋 Página copiada al portapapeles ({len(texto)} chars)")
+    MODULOS_PENDIENTES = obtener_smartbooks_pendientes(texto)
+    if not MODULOS_PENDIENTES:
+        print("✅ No hay SmartBooks pendientes antes de 'Further Study...'.")
+        return
+    print(f"🔹 Pendientes: {', '.join(MODULOS_PENDIENTES)}")
+
+    detenido = False
+    for nombre in list(MODULOS_PENDIENTES):
+        verificar_detencion()
+        if not abrir_smartbook(nombre):
+            print(f"⚠️ No se pudo abrir {nombre}; se intenta el siguiente.")
+            continue
+        print(f"🚀 Iniciando {nombre}")
+        FLUJO_ACTUAL = 'SMARTBOOK'
+        # Un SmartBook termina con "sin respuesta" del chatbot, así que la
+        # ausencia de COMPLETADO_FLAG no detiene la cadena: solo la detiene
+        # Ctrl+Alt+P (verificar_detencion) o quedarse sin módulos.
+        automatizacion_completa()
+        if DETENCION_MANUAL_FLAG:
+            print("🛑 Detenido con Ctrl+Alt+P: se cancela la cadena de SmartBooks.")
+            detenido = True
+            break
+        verificar_detencion()
+        if not volver_a_assignments():
+            print("⚠️ No se pudo volver a Assignments; se intenta el siguiente.")
+            continue
+        texto = copiar_pagina_completa()
+        MODULOS_PENDIENTES = obtener_smartbooks_pendientes(texto)
+
+    if detenido:
+        print("🛑 Cadena de SmartBooks cancelada por el usuario.")
+    else:
+        print("🏁 Todos los SmartBooks pendientes han sido procesados.")
+
+
 def pasar_a_siguiente_pregunta():
     global FINISHED_FLAG
     if FLUJO_ACTUAL in ('QUIZ', 'ASSIGNMENTS') and (
@@ -1060,9 +1368,13 @@ def finalizar_pregunta():
 # BUCLE PRINCIPAL
 # ============================================================
 def automatizacion_completa():
-    global ELEMENTOS_ACTUALES, FINISHED_FLAG
+    global ELEMENTOS_ACTUALES, FINISHED_FLAG, COMPLETADO_FLAG
+    global DETENCION_MANUAL_FLAG, VENTANA_ACTIVA
 
     FINISHED_FLAG = False
+    COMPLETADO_FLAG = False
+    DETENCION_MANUAL_FLAG = False
+    VENTANA_ACTIVA = 'CUESTIONARIO'
     EVENTO_DETENCION.clear()
 
     requeridas = COORDENADAS_BASE + (
@@ -1076,6 +1388,7 @@ def automatizacion_completa():
     print("AUTOMATIZACIÓN (IDs + auto-scroll en bloqueo)")
     print("=" * 60)
 
+    detenido_manualmente = False
     try:
         n = 1
         reintentos_bloqueo = 0
@@ -1090,6 +1403,8 @@ def automatizacion_completa():
 
             print(f"\n🔹 Iteración {n}")
             print("-" * 40)
+
+            cambiar_a_cuestionario()
 
             # 1. Enfocar + capturar. En Assignments no abrir Snipping ni
             # hacer otro clic después del enfoque, para preservar overlays.
@@ -1321,8 +1636,15 @@ def automatizacion_completa():
             n += 1
 
     except KeyboardInterrupt:
+        detenido_manualmente = True
+        DETENCION_MANUAL_FLAG = True
         EVENTO_DETENCION.clear()
         print("\n🛑 Detenido por el usuario")
+    finally:
+        # Solo se encadena el flujo posterior si la pantalla confirma que el
+        # cuestionario terminó de verdad, no si fue un error de copia/parseo.
+        if not detenido_manualmente and _confirmar_pantalla_completada():
+            COMPLETADO_FLAG = True
 
 
 # ============================================================
@@ -1818,7 +2140,7 @@ def mostrar_menu():
             return op
 
 def main():
-    global FLUJO_ACTUAL
+    global FLUJO_ACTUAL, DOS_MONITORES
     iniciar_monitor_detencion()
     print("El detector se carga al calibrar o iniciar una ejecución. Florence-2 es opcional y está desactivado por defecto.\n")
 
@@ -1859,6 +2181,13 @@ def main():
             if faltantes:
                 print(f"❌ Faltan coordenadas: {', '.join(faltantes)}. Usa la opción 1 primero.")
                 continue
+            respuesta_monitores = input(
+                "¿Usas 2 monitores? (S/n, predeterminado: sí): "
+            ).strip().lower()
+            DOS_MONITORES = respuesta_monitores not in ('n', 'no')
+            if not DOS_MONITORES:
+                print("ℹ️ Un monitor: Alt+Tab alternará cuestionario y chatbot. "
+                      "Deja el cuestionario delante antes de iniciar.")
             usar_florence = input(
                 "¿Activar Florence-2 para clasificar controles ambiguos? (s/N): "
             ).strip().lower() == 's'
@@ -1873,7 +2202,13 @@ def main():
             print("\n🚀 Iniciando en 3s...")
             time.sleep(3)
             automatizacion_completa()
-            if FINISHED_FLAG:
+            if COMPLETADO_FLAG:
+                print(f"✅ {FLUJO_ACTUAL} completado; continúa el flujo posterior.")
+                try:
+                    flujo_post_finalizacion()
+                except KeyboardInterrupt:
+                    print("\n🛑 Detenido por el usuario")
+            elif FINISHED_FLAG:
                 print(f"✅ Ejecución de {FLUJO_ACTUAL} finalizada; regreso al menú.")
         elif op == '3':
             borrar_coordenadas_json()
