@@ -842,9 +842,11 @@ def esperar_texto_chatbot(timeout=TIMEOUT_RESPUESTA_CHATBOT):
     """Espera a que aparezca el cursor de texto sobre la respuesta."""
     if not coordenadas.get('INICIO') or not coordenadas.get('FINAL'):
         return False
+    # INICIO es el punto calibrado sobre la respuesta: ahí aparece el I-beam
+    # en cuanto existe texto. El punto medio puede caer en blanco si la
+    # respuesta todavía es corta.
     sx, sy = coordenadas['INICIO']
-    ex, ey = coordenadas['FINAL']
-    pyautogui.moveTo((sx + ex) // 2, (sy + ey) // 2)
+    pyautogui.moveTo(sx, sy)
     inicio = time.time()
     while time.time() - inicio < timeout:
         verificar_detencion()
