@@ -2199,8 +2199,8 @@ def main():
                 continue
             if not configurar_detector(usar_florence, usar_paddleocr):
                 continue
-            print("\n🚀 Iniciando en 3s...")
-            time.sleep(3)
+            print("\n🚀 Iniciando en 5s...")
+            time.sleep(5)
             automatizacion_completa()
             if COMPLETADO_FLAG:
                 print(f"✅ {FLUJO_ACTUAL} completado; continúa el flujo posterior.")
