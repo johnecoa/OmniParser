@@ -885,7 +885,6 @@ def pegar_contexto_en_chatbot(payload):
         pyautogui.click(x, y); time.sleep(0.1)
         pyautogui.click(x, y); time.sleep(0.1)
         pyautogui.hotkey('ctrl', 'v')  # Adjunta la captura
-        time.sleep(2.3)  # Da tiempo a la interfaz para procesar la imagen
 
         pyperclip.copy(payload)
         pyautogui.hotkey('ctrl', 'v')  # Añade el parseado al mismo mensaje
