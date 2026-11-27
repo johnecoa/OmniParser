@@ -35,12 +35,12 @@ TIMEOUT_ENVIAR_CHATBOT = 20
 TIMEOUT_RESPUESTA_CHATBOT = 60
 VERIFICAR_CADA_N_PREGUNTAS = 3
 
-# Pausa global: Ctrl + Alt + P. Se consulta con GetAsyncKeyState, así que
+# Detención global: Ctrl + Alt + P. Se consulta con GetAsyncKeyState, así que
 # funciona aunque la terminal de Conda no tenga el foco.
-TECLAS_PAUSA = (0x11, 0x12, 0x50)  # VK_CONTROL, VK_MENU (Alt), VK_P
-INTERVALO_PAUSA = 0.05
-EVENTO_PAUSA = threading.Event()
-_PAUSA_HILO_INICIADO = False
+TECLAS_DETENCION = (0x11, 0x12, 0x50)  # VK_CONTROL, VK_MENU (Alt), VK_P
+INTERVALO_DETENCION = 0.05
+EVENTO_DETENCION = threading.Event()
+_DETENCION_HILO_INICIADO = False
 ULTIMA_RESPUESTA_CHATBOT = None
 ACCION_CHATBOT_RE = re.compile(
     r'(?:^|;)\s*(?:'
@@ -90,48 +90,40 @@ FINISHED_FLAG = False
 
 
 # ============================================================
-# PAUSA GLOBAL (Ctrl + Alt + P)
+# DETENCIÓN GLOBAL (Ctrl + Alt + P)
 # ============================================================
-def _monitorear_pausa():
+def _monitorear_detencion():
     """Hilo daemon: detecta Ctrl+Alt+P aunque otra ventana tenga el foco."""
     pulsado_antes = False
     while True:
         try:
             pulsado = all(
                 ctypes.windll.user32.GetAsyncKeyState(tecla) & 0x8000
-                for tecla in TECLAS_PAUSA
+                for tecla in TECLAS_DETENCION
             )
-            if pulsado and not pulsado_antes:
-                if EVENTO_PAUSA.is_set():
-                    EVENTO_PAUSA.clear()
-                    print("\n▶️ Programa reanudado (Ctrl+Alt+P)")
-                else:
-                    EVENTO_PAUSA.set()
-                    print("\n⏸️ Programa pausado (Ctrl+Alt+P para reanudar)")
+            if pulsado and not pulsado_antes and not EVENTO_DETENCION.is_set():
+                EVENTO_DETENCION.set()
+                print("\n🛑 Ctrl+Alt+P: deteniendo la automatización...")
             pulsado_antes = pulsado
         except Exception:
             pass
-        time.sleep(INTERVALO_PAUSA)
+        time.sleep(INTERVALO_DETENCION)
 
 
-def iniciar_monitor_pausa():
-    """Arranca una sola vez el monitor de pausa global."""
-    global _PAUSA_HILO_INICIADO
-    if _PAUSA_HILO_INICIADO:
+def iniciar_monitor_detencion():
+    """Arranca una sola vez el monitor de detención global."""
+    global _DETENCION_HILO_INICIADO
+    if _DETENCION_HILO_INICIADO:
         return
-    _PAUSA_HILO_INICIADO = True
-    threading.Thread(target=_monitorear_pausa, daemon=True).start()
-    print("⏸️ Pausa global: Ctrl+Alt+P (aunque esta terminal no esté activa)")
+    _DETENCION_HILO_INICIADO = True
+    threading.Thread(target=_monitorear_detencion, daemon=True).start()
+    print("🛑 Detención global: Ctrl+Alt+P (aunque esta terminal no esté activa)")
 
 
-def verificar_pausa():
-    """Bloquea el flujo hasta que se vuelva a pulsar Ctrl+Alt+P."""
-    if not EVENTO_PAUSA.is_set():
-        return
-    print("⏸️ Pausado. CTRL+ALT+P para continuar...")
-    while EVENTO_PAUSA.is_set():
-        time.sleep(0.1)
-    print("▶️ Continuando...")
+def verificar_detencion():
+    """Sale del bucle como Ctrl+C si se pulsó Ctrl+Alt+P."""
+    if EVENTO_DETENCION.is_set():
+        raise KeyboardInterrupt
 
 
 # ============================================================
@@ -834,7 +826,7 @@ def esperar_envio_chatbot(timeout=TIMEOUT_ENVIAR_CHATBOT):
     pyautogui.moveTo(px, py)
     inicio = time.time()
     while time.time() - inicio < timeout:
-        verificar_pausa()
+        verificar_detencion()
         estado, _, _ = estado_cursor()
         if estado in ('arrow', 'hand'):
             return True
@@ -855,7 +847,7 @@ def esperar_texto_chatbot(timeout=TIMEOUT_RESPUESTA_CHATBOT):
     pyautogui.moveTo((sx + ex) // 2, (sy + ey) // 2)
     inicio = time.time()
     while time.time() - inicio < timeout:
-        verificar_pausa()
+        verificar_detencion()
         estado, _, _ = estado_cursor()
         if estado in ('ibeam', 'hand'):
             time.sleep(ESPERA_TEXTO_CHATBOT)
@@ -924,7 +916,7 @@ def obtener_respuesta_chatbot():
         # 0.4 s tras ver el texto. Si aún está a medias, un par de reintentos
         # cortos; no volvemos a esperar 3 s fijos.
         for intento in range(3):
-            verificar_pausa()
+            verificar_detencion()
             msg = _copiar_region_respuesta()
             if (msg and msg != ULTIMA_RESPUESTA_CHATBOT
                     and ACCION_CHATBOT_RE.search(msg)):
@@ -1054,6 +1046,7 @@ def automatizacion_completa():
     global ELEMENTOS_ACTUALES, FINISHED_FLAG
 
     FINISHED_FLAG = False
+    EVENTO_DETENCION.clear()
 
     requeridas = COORDENADAS_BASE + (
         COORDENADAS_PRIORIDAD if FLUJO_ACTUAL == 'SMARTBOOK' else [])
@@ -1073,7 +1066,7 @@ def automatizacion_completa():
         acciones_fallidas = []
 
         while True:
-            verificar_pausa()
+            verificar_detencion()
             if FINISHED_FLAG:
                 print("🏁 Detenido por fin de asignación")
                 break
@@ -1191,7 +1184,7 @@ def automatizacion_completa():
             reintentos_bloqueo = 0  # resetear tras éxito
 
             # 6. Ejecutar
-            verificar_pausa()
+            verificar_detencion()
             if FLUJO_ACTUAL == 'ASSIGNMENTS':
                 # Reúne las acciones que responden la pregunta. Solo se avanza
                 # si todas se aplicaron de verdad sobre la captura actual.
@@ -1302,6 +1295,7 @@ def automatizacion_completa():
             n += 1
 
     except KeyboardInterrupt:
+        EVENTO_DETENCION.clear()
         print("\n🛑 Detenido por el usuario")
 
 
@@ -1791,7 +1785,7 @@ def mostrar_menu():
     print("5. Copiar prompt del chatbot al portapapeles")
     print("6. Verificar/calibrar escala de clics")
     print("7. Salir")
-    print("⏸️  Pausa global: Ctrl+Alt+P (aunque esta terminal no esté activa)")
+    print("🛑  Detener con Ctrl+Alt+P (aunque esta terminal no esté activa)")
     while True:
         op = input("\nOpción (1-7): ").strip()
         if op in '1234567':
@@ -1799,7 +1793,7 @@ def mostrar_menu():
 
 def main():
     global FLUJO_ACTUAL
-    iniciar_monitor_pausa()
+    iniciar_monitor_detencion()
     print("El detector se carga al calibrar o iniciar una ejecución. Florence-2 es opcional y está desactivado por defecto.\n")
 
     # Intentar cargar coordenadas persistidas
