@@ -43,7 +43,7 @@ _DETENCION_HILO_INICIADO = False
 ULTIMA_RESPUESTA_CHATBOT = None
 FIN_CHATBOT_RE = re.compile(
     r'\b(?:'
-    r'finalizado|finalizada|finished|finish'
+    r'finalizado|finalizada|terminado|terminada|finished|finish'
     r'|completado|completada|completed'
     r'|no\s+(?:hay|more)\s+(?:más\s+)?preguntas'
     r'|no\s+more\s+questions'
@@ -360,7 +360,9 @@ def build_payload(elementos, flujo=None):
     comunes = (
         "REGLAS GENERALES: Responde solo con acciones separadas por ';'. "
         "Sin markdown ni explicaciones. Usa solo IDs numéricos de la lista. "
-        "El script gestiona la navegación: no pulses Next, Submit ni prioridad."
+        "El script gestiona la navegación: no pulses Next, Submit ni prioridad. "
+        "Si no hay acción, deja el mensaje vacío: no escribas mensajes de cierre "
+        "ni explicaciones."
     )
 
     if flujo == 'SMARTBOOK':
@@ -396,7 +398,7 @@ def build_payload(elementos, flujo=None):
             'el hueco puede estar en cualquier dirección, no siempre junto a la etiqueta. Devuelve UN solo '
             'D:origen>destino por turno.\n'
             '5. Cuando la pregunta esté completa, devuelve B:question_done. El script avanza y detecta '
-            'el final sin enviar el cuestionario: no devuelvas B:submit, B:confirm ni B:finished.'
+            'el final sin enviar el cuestionario. Si no queda acción, mensaje vacío.'
         )
     else:
         nombre_flujo = ('QUIZ (sin prioridad: responde y el script avanza; '
@@ -407,7 +409,7 @@ def build_payload(elementos, flujo=None):
             '2. Matching / drag & drop: si aparece, incluye TODAS las parejas en la misma respuesta; '
             'la imagen decide el hueco y el texto decide el emparejamiento.\n'
             '3. No pulses Next ni Submit: el script avanza solo y detecta el final sin enviar. '
-            'No devuelvas B:submit, B:confirm ni B:finished.'
+            'Si no queda acción, mensaje vacío.'
         )
 
     lineas.append(f'MODO DE CUESTIONARIO: {nombre_flujo}')
